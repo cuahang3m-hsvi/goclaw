@@ -1,0 +1,180 @@
+diff --git a/cmd/consolidation_toggle.go b/cmd/consolidation_toggle.go
+new file mode 100644
+index 00000000..2054912a
+--- /dev/null
++++ b/cmd/consolidation_toggle.go
+@@ -0,0 +1,45 @@
++package cmd
++
++import (
++	"fmt"
++	"os"
++	"strings"
++
++	"github.com/nextlevelbuilder/goclaw/internal/consolidation"
++)
++
++const consolidationEnabledEnv = "GOCLAW_CONSOLIDATION_ENABLED"
++
++// parseConsolidationEnabled parses GOCLAW_CONSOLIDATION_ENABLED strictly.
++// Absent or empty defaults to true; only "true" or "false" (case-insensitive) are accepted.
++func parseConsolidationEnabled(val string, isSet bool) (bool, error) {
++	if !isSet {
++		return true, nil
++	}
++	trimmed := strings.TrimSpace(strings.ToLower(val))
++	if trimmed == "" {
++		return true, nil
++	}
++	switch trimmed {
++	case "true":
++		return true, nil
++	case "false":
++		return false, nil
++	default:
++		return false, fmt.Errorf("invalid %s=%q: must be \"true\" or \"false\"", consolidationEnabledEnv, val)
++	}
++}
++
++func resolveConsolidationEnabled() (bool, error) {
++	val, isSet := os.LookupEnv(consolidationEnabledEnv)
++	return parseConsolidationEnabled(val, isSet)
++}
++
++// registerConsolidationIfEnabled wires consolidation only when enabled.
++// When disabled, it returns a no-op cleanup and does not subscribe to the event bus.
++func registerConsolidationIfEnabled(enabled bool, deps consolidation.ConsolidationDeps) func() {
++	if !enabled {
++		return func() {}
++	}
++	return consolidation.Register(deps)
++}
+diff --git a/cmd/consolidation_toggle_test.go b/cmd/consolidation_toggle_test.go
+new file mode 100644
+index 00000000..41f1c5d1
+--- /dev/null
++++ b/cmd/consolidation_toggle_test.go
+@@ -0,0 +1,88 @@
++package cmd
++
++import (
++	"testing"
++
++	"github.com/nextlevelbuilder/goclaw/internal/consolidation"
++	"github.com/nextlevelbuilder/goclaw/internal/eventbus"
++)
++
++func TestParseConsolidationEnabled(t *testing.T) {
++	tests := []struct {
++		name    string
++		val     string
++		isSet   bool
++		want    bool
++		wantErr bool
++	}{
++		{name: "absent defaults true", val: "", isSet: false, want: true},
++		{name: "empty defaults true", val: "  ", isSet: true, want: true},
++		{name: "explicit true", val: "true", isSet: true, want: true},
++		{name: "explicit TRUE trimmed", val: " TRUE ", isSet: true, want: true},
++		{name: "explicit false", val: "false", isSet: true, want: false},
++		{name: "explicit FALSE trimmed", val: " False ", isSet: true, want: false},
++		{name: "invalid numeric 1", val: "1", isSet: true, wantErr: true},
++		{name: "invalid numeric 0", val: "0", isSet: true, wantErr: true},
++		{name: "invalid yes", val: "yes", isSet: true, wantErr: true},
++		{name: "invalid word", val: "off", isSet: true, wantErr: true},
++	}
++
++	for _, tc := range tests {
++		t.Run(tc.name, func(t *testing.T) {
++			got, err := parseConsolidationEnabled(tc.val, tc.isSet)
++			if (err != nil) != tc.wantErr {
++				t.Fatalf("parseConsolidationEnabled(%q, %v) err=%v, wantErr=%v", tc.val, tc.isSet, err, tc.wantErr)
++			}
++			if !tc.wantErr && got != tc.want {
++				t.Fatalf("parseConsolidationEnabled(%q, %v) = %v, want %v", tc.val, tc.isSet, got, tc.want)
++			}
++		})
++	}
++}
++
++type recordingEventBus struct {
++	eventbus.DomainEventBus
++	subscribed []eventbus.EventType
++}
++
++func (b *recordingEventBus) Subscribe(eventType eventbus.EventType, handler eventbus.DomainEventHandler) func() {
++	b.subscribed = append(b.subscribed, eventType)
++	return b.DomainEventBus.Subscribe(eventType, handler)
++}
++
++func TestRegisterConsolidationIfEnabled(t *testing.T) {
++	t.Run("disabled does not subscribe", func(t *testing.T) {
++		bus := &recordingEventBus{DomainEventBus: eventbus.NewDomainEventBus(eventbus.Config{})}
++		cleanup := registerConsolidationIfEnabled(false, consolidation.ConsolidationDeps{
++			EventBus: bus,
++		})
++		defer cleanup()
++		if len(bus.subscribed) != 0 {
++			t.Fatalf("expected 0 event subscriptions when disabled, got %v", bus.subscribed)
++		}
++	})
++
++	t.Run("enabled subscribes consolidation events", func(t *testing.T) {
++		bus := &recordingEventBus{DomainEventBus: eventbus.NewDomainEventBus(eventbus.Config{})}
++		cleanup := registerConsolidationIfEnabled(true, consolidation.ConsolidationDeps{
++			EventBus: bus,
++		})
++		defer cleanup()
++		if len(bus.subscribed) == 0 {
++			t.Fatal("expected consolidation event subscriptions when enabled")
++		}
++		hasSessionCompleted := false
++		hasEpisodicCreated := false
++		for _, ev := range bus.subscribed {
++			if ev == eventbus.EventSessionCompleted {
++				hasSessionCompleted = true
++			}
++			if ev == eventbus.EventEpisodicCreated {
++				hasEpisodicCreated = true
++			}
++		}
++		if !hasSessionCompleted || !hasEpisodicCreated {
++			t.Fatalf("missing expected subscriptions; got %v", bus.subscribed)
++		}
++	})
++}
+diff --git a/cmd/gateway.go b/cmd/gateway.go
+index f932f8a1..5d20015a 100644
+--- a/cmd/gateway.go
++++ b/cmd/gateway.go
+@@ -112,6 +112,11 @@ func runGateway() {
+ 		slog.Error("unsafe gateway auth configuration", "error", err)
+ 		os.Exit(1)
+ 	}
++	consolidationEnabled, err := resolveConsolidationEnabled()
++	if err != nil {
++		slog.Error("invalid consolidation configuration", "error", err)
++		os.Exit(1)
++	}
+ 
+ 	// Edition override: explicit GOCLAW_EDITION takes precedence over auto-detection.
+ 	// Auto-detection happens later in setupStoresAndTracing (sqlite → lite).
+@@ -234,14 +239,16 @@ func runGateway() {
+ 	bgProvider, bgModel := resolveBackgroundProvider(cfg, providerRegistry)
+ 
+ 	// V3: Wire consolidation pipeline (episodic → semantic → KG → dreaming)
+-	if pgStores.Episodic != nil {
++	if !consolidationEnabled {
++		slog.Info("consolidation disabled via GOCLAW_CONSOLIDATION_ENABLED=false; preserving session history")
++	} else if pgStores.Episodic != nil {
+ 		if bgProvider != nil {
+ 			var kgExtractor *kg.Extractor
+ 			if pgStores.KnowledgeGraph != nil {
+ 				kgExtractor = kg.NewExtractor(bgProvider, bgModel, 0)
+ 				kgExtractor.SetUsageCapService(usageCapSvc)
+ 			}
+-			cleanupConsolidation := consolidation.Register(consolidation.ConsolidationDeps{
++			cleanupConsolidation := registerConsolidationIfEnabled(consolidationEnabled, consolidation.ConsolidationDeps{
+ 				EpisodicStore: pgStores.Episodic,
+ 				MemoryStore:   pgStores.Memory,
+ 				KGStore:       pgStores.KnowledgeGraph,
