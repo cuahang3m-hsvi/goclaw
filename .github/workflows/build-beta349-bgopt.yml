@@ -1,0 +1,108 @@
+# Bản nháp local đã rà soát — CHƯA push, CHƯA chạy CI (chờ Codex duyệt).
+# Chỉ xuất artifact tar.gz + sha256 với quyền tối thiểu contents: read.
+
+name: Build GoClaw Beta349 (HS3M bgopt)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-goclaw-beta349
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: https://github.com/nextlevelbuilder/goclaw.git
+  UPSTREAM_COMMIT: 8b87ecb4a7ad58769089ce17903366a2b6e15a34
+  IMAGE_TAG: hs3m-beta349-bgopt
+  PATCH_FILE: consolidation-toggle-beta349.patch
+
+jobs:
+  build-artifact:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout deployment companion repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Go 1.26 (match upstream Dockerfile)
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.26.x"
+
+      - name: Clone pinned upstream commit and apply patch
+        run: |
+          set -euo pipefail
+          git init upstream
+          git -C upstream remote add origin "${UPSTREAM_REPO}"
+          git -C upstream fetch --depth=1 origin "${UPSTREAM_COMMIT}"
+          git -C upstream checkout --detach FETCH_HEAD
+          ACTUAL_SHA=$(git -C upstream rev-parse HEAD)
+          test "${ACTUAL_SHA}" = "${UPSTREAM_COMMIT}"
+          git -C upstream apply --check "../${PATCH_FILE}"
+          git -C upstream apply "../${PATCH_FILE}"
+          git -C upstream status --short
+
+      - name: Run consolidation toggle unit tests (uses webui embed_stub)
+        working-directory: upstream
+        run: |
+          go test -v ./cmd -run '^TestParseConsolidationEnabled$'
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build linux/amd64 image (keep ENABLE_EMBEDUI and ENABLE_PYTHON)
+        run: |
+          set -euo pipefail
+          docker buildx build \
+            --platform linux/amd64 \
+            --load \
+            --build-arg ENABLE_EMBEDUI=true \
+            --build-arg ENABLE_PYTHON=true \
+            --build-arg VERSION="${IMAGE_TAG}" \
+            --build-arg COMMIT_SHA="${UPSTREAM_COMMIT}" \
+            --label "org.opencontainers.image.revision=${UPSTREAM_COMMIT}" \
+            --label "org.opencontainers.image.source=${UPSTREAM_REPO}" \
+            -t "goclaw:${IMAGE_TAG}" \
+            upstream
+
+      - name: Smoke test binary version and invalid consolidation flag (fail-closed before DB)
+        run: |
+          set -euo pipefail
+          VER_OUT=$(timeout 15s docker run --rm --network=none "goclaw:${IMAGE_TAG}" version 2>&1)
+          echo "${VER_OUT}"
+          printf '%s\n' "${VER_OUT}" | grep -F "8b87ecb4" >/dev/null
+
+          set +e
+          BAD_OUT=$(timeout 15s docker run --rm --network=none \
+            -e GOCLAW_GATEWAY_TOKEN=smoke-test-only-token-0123456789 \
+            -e GOCLAW_CONSOLIDATION_ENABLED=invalid \
+            "goclaw:${IMAGE_TAG}" serve 2>&1)
+          BAD_RC=$?
+          set -e
+
+          echo "SMOKE_BAD_FLAG_RC=${BAD_RC}"
+          echo "${BAD_OUT}"
+          test "${BAD_RC}" -ne 0
+          test "${BAD_RC}" -ne 124
+          printf '%s\n' "${BAD_OUT}" | grep -F "invalid consolidation configuration" >/dev/null
+          echo "SMOKE_CHECKS_OK=true"
+
+      - name: Export image tarball and SHA-256
+        run: |
+          set -euo pipefail
+          docker save "goclaw:${IMAGE_TAG}" | gzip -6 > "goclaw-${IMAGE_TAG}.tar.gz"
+          sha256sum "goclaw-${IMAGE_TAG}.tar.gz" | tee "goclaw-${IMAGE_TAG}.tar.gz.sha256"
+          ls -lh "goclaw-${IMAGE_TAG}.tar.gz"
+
+      - name: Upload image artifact (retention 7 days)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: goclaw-hs3m-beta349-bgopt-amd64
+          path: |
+            goclaw-${{ env.IMAGE_TAG }}.tar.gz
+            goclaw-${{ env.IMAGE_TAG }}.tar.gz.sha256
+          retention-days: 7

@@ -1,0 +1,127 @@
+diff --git a/cmd/consolidation_toggle.go b/cmd/consolidation_toggle.go
+new file mode 100644
+index 00000000..2054912a
+--- /dev/null
++++ b/cmd/consolidation_toggle.go
+@@ -0,0 +1,45 @@
++package cmd
++
++import (
++	"fmt"
++	"os"
++	"strings"
++
++	"github.com/nextlevelbuilder/goclaw/internal/consolidation"
++)
++
++const consolidationEnabledEnv = "GOCLAW_CONSOLIDATION_ENABLED"
++
++// parseConsolidationEnabled parses GOCLAW_CONSOLIDATION_ENABLED strictly.
++// Absent or empty defaults to true; only "true" or "false" (case-insensitive) are accepted.
++func parseConsolidationEnabled(val string, isSet bool) (bool, error) {
++	if !isSet {
++		return true, nil
++	}
++	trimmed := strings.TrimSpace(strings.ToLower(val))
++	if trimmed == "" {
++		return true, nil
++	}
++	switch trimmed {
++	case "true":
++		return true, nil
++	case "false":
++		return false, nil
++	default:
++		return false, fmt.Errorf("invalid %s=%q: must be \"true\" or \"false\"", consolidationEnabledEnv, val)
++	}
++}
++
++func resolveConsolidationEnabled() (bool, error) {
++	val, isSet := os.LookupEnv(consolidationEnabledEnv)
++	return parseConsolidationEnabled(val, isSet)
++}
++
++// registerConsolidationIfEnabled wires consolidation only when enabled.
++// When disabled, it returns a no-op cleanup and does not subscribe to the event bus.
++func registerConsolidationIfEnabled(enabled bool, deps consolidation.ConsolidationDeps) func() {
++	if !enabled {
++		return func() {}
++	}
++	return consolidation.Register(deps)
++}
+diff --git a/cmd/consolidation_toggle_test.go b/cmd/consolidation_toggle_test.go
+new file mode 100644
+index 00000000..41f1c5d1
+--- /dev/null
++++ b/cmd/consolidation_toggle_test.go
+@@ -0,0 +1,34 @@
++package cmd
++
++import "testing"
++
++func TestParseConsolidationEnabled(t *testing.T) {
++	tests := []struct {
++		name    string
++		val     string
++		isSet   bool
++		want    bool
++		wantErr bool
++	}{
++		{name: "absent defaults true", val: "", isSet: false, want: true},
++		{name: "empty defaults true", val: "  ", isSet: true, want: true},
++		{name: "explicit true", val: "true", isSet: true, want: true},
++		{name: "explicit TRUE trimmed", val: " TRUE ", isSet: true, want: true},
++		{name: "explicit false", val: "false", isSet: true, want: false},
++		{name: "explicit FALSE trimmed", val: " False ", isSet: true, want: false},
++		{name: "invalid numeric 1", val: "1", isSet: true, wantErr: true},
++		{name: "invalid numeric 0", val: "0", isSet: true, wantErr: true},
++		{name: "invalid yes", val: "yes", isSet: true, wantErr: true},
++		{name: "invalid word", val: "off", isSet: true, wantErr: true},
++	}
++
++	for _, tc := range tests {
++		t.Run(tc.name, func(t *testing.T) {
++			got, err := parseConsolidationEnabled(tc.val, tc.isSet)
++			if (err != nil) != tc.wantErr {
++				t.Fatalf("parseConsolidationEnabled(%q, %v) err=%v, wantErr=%v", tc.val, tc.isSet, err, tc.wantErr)
++			}
++			if !tc.wantErr && got != tc.want {
++				t.Fatalf("parseConsolidationEnabled(%q, %v) = %v, want %v", tc.val, tc.isSet, got, tc.want)
++			}
++		})
++	}
++}
+diff --git a/cmd/gateway.go b/cmd/gateway.go
+--- a/cmd/gateway.go
++++ b/cmd/gateway.go
+@@ -234,6 +234,11 @@ func runGateway() {
+ 	if err := config.ValidateGatewayAuth(cfg.Gateway); err != nil {
+ 		slog.Error("unsafe gateway auth configuration", "error", err)
+ 		os.Exit(1)
+ 	}
++	consolidationEnabled, err := resolveConsolidationEnabled()
++	if err != nil {
++		slog.Error("invalid consolidation configuration", "error", err)
++		os.Exit(1)
++	}
+ 
+ 	// Edition override: explicit GOCLAW_EDITION takes precedence over auto-detection.
+@@ -442,7 +447,9 @@ func runGateway() {
+ 	// agents.defaults.provider, or the first registered one) pins the KG
+ 	// extractor as before; otherwise the semantic worker resolves it per event.
+-	if pgStores.Episodic != nil {
++	if !consolidationEnabled {
++		slog.Info("consolidation disabled via GOCLAW_CONSOLIDATION_ENABLED=false; preserving session history")
++	} else if pgStores.Episodic != nil {
+ 		var kgExtractor consolidation.EntityExtractor
+ 		bgProvider, bgModel := resolveBackgroundProvider(cfg, providerRegistry)
+ 		if bgProvider != nil && pgStores.KnowledgeGraph != nil {
+@@ -450,7 +457,7 @@ func runGateway() {
+ 			e.SetUsageCapService(usageCapSvc)
+ 			kgExtractor = e
+ 		}
+-		cleanupConsolidation := consolidation.Register(consolidation.ConsolidationDeps{
++		cleanupConsolidation := registerConsolidationIfEnabled(consolidationEnabled, consolidation.ConsolidationDeps{
+ 			EpisodicStore: pgStores.Episodic,
+ 			MemoryStore:   pgStores.Memory,
+ 			KGStore:       pgStores.KnowledgeGraph,
