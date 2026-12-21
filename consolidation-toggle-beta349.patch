@@ -1,6 +1,6 @@
 diff --git a/cmd/consolidation_toggle.go b/cmd/consolidation_toggle.go
 new file mode 100644
-index 00000000..2054912a
+index 0000000..2054912
 --- /dev/null
 +++ b/cmd/consolidation_toggle.go
 @@ -0,0 +1,45 @@
@@ -51,10 +51,10 @@ index 00000000..2054912a
 +}
 diff --git a/cmd/consolidation_toggle_test.go b/cmd/consolidation_toggle_test.go
 new file mode 100644
-index 00000000..41f1c5d1
+index 0000000..67f8e80
 --- /dev/null
 +++ b/cmd/consolidation_toggle_test.go
-@@ -0,0 +1,34 @@
+@@ -0,0 +1,36 @@
 +package cmd
 +
 +import "testing"
@@ -92,10 +92,10 @@ index 00000000..41f1c5d1
 +	}
 +}
 diff --git a/cmd/gateway.go b/cmd/gateway.go
+index abd2575..2330982 100644
 --- a/cmd/gateway.go
 +++ b/cmd/gateway.go
-@@ -234,6 +234,11 @@ func runGateway() {
- 	if err := config.ValidateGatewayAuth(cfg.Gateway); err != nil {
+@@ -235,6 +235,11 @@ func runGateway() {
  		slog.Error("unsafe gateway auth configuration", "error", err)
  		os.Exit(1)
  	}
@@ -106,7 +106,9 @@ diff --git a/cmd/gateway.go b/cmd/gateway.go
 +	}
  
  	// Edition override: explicit GOCLAW_EDITION takes precedence over auto-detection.
+ 	// Auto-detection happens later in setupStoresAndTracing (sqlite → lite).
 @@ -442,7 +447,9 @@ func runGateway() {
+ 	// without a restart. A provider resolvable now (gateway.background_provider,
  	// agents.defaults.provider, or the first registered one) pins the KG
  	// extractor as before; otherwise the semantic worker resolves it per event.
 -	if pgStores.Episodic != nil {
